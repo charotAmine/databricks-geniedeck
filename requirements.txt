@@ -1,0 +1,10 @@
+flask
+flask-cors
+python-pptx
+httpx
+python-dotenv
+lxml
+playwright
+pdf2image
+pydub
+Pillow
