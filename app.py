@@ -23,7 +23,6 @@ load_dotenv()
 
 from llm_processor import synthesize_to_slides
 from ppt_builder import create_ergonomic_deck
-from teams_presenter import TeamsPresenter
 
 # Import Genie client from file with spaces in name
 _genie_path = os.path.join(os.path.dirname(__file__), "genie_deep_research (2).py")
@@ -144,7 +143,6 @@ def generate():
             space_id = os.getenv("GENIE_SPACE_ID", "01f1188363ec16e5a6399fb48becfe2c")
             client = GenieDeepResearchClient()
 
-            # Step 1a: create conversation
             yield _sse("step", {"id": "genie_conv", "label": "Creating research conversation", "status": "running"})
             try:
                 conv_id = asyncio.run(client._create_conversation(space_id, query))
@@ -156,7 +154,6 @@ def generate():
                 return
             yield _sse("step", {"id": "genie_conv", "label": "Conversation created", "status": "done"})
 
-            # Step 1b: send message
             yield _sse("step", {"id": "genie_msg", "label": "Sending research query", "status": "running"})
             try:
                 msg_id = asyncio.run(client._send_message(space_id, conv_id, query))
@@ -168,7 +165,6 @@ def generate():
                 return
             yield _sse("step", {"id": "genie_msg", "label": "Query sent to Genie", "status": "done"})
 
-            # Step 1c: poll for results with live reasoning steps
             yield _sse("step", {"id": "genie_research", "label": "Genie is researching your data …", "status": "running"})
             seen_steps = set()
             result = None
@@ -187,7 +183,6 @@ def generate():
                     status = data.get("status", "UNKNOWN")
                     is_final = data.get("is_final", False)
 
-                    # Extract and stream reasoning steps
                     steps = client._extract_reasoning_steps(data)
                     for step in steps:
                         step_key = f"{step.type}:{step.title}"
@@ -268,267 +263,6 @@ def generate():
 @app.route("/api/download/<filename>")
 def download(filename):
     return send_from_directory(GENERATED_DIR, filename, as_attachment=True)
-
-
-@app.route("/api/narrate", methods=["POST"])
-def narrate():
-    """Stream GPT Audio narration for a slide's pitch text.
-
-    Request body: { "text": "...", "slide_title": "..." }
-    Response: SSE with events 'audio' (base64 PCM16 chunks) and 'transcript'.
-    """
-    import httpx
-
-    body = request.json or {}
-    text = body.get("text", "")
-    slide_title = body.get("slide_title", "")
-
-    if not text:
-        return jsonify({"error": "No text provided"}), 400
-
-    endpoint = os.getenv("GPT_AUDIO_ENDPOINT", "")
-    token = os.getenv("DATABRICKS_TOKEN", "")
-    if not endpoint or not token:
-        return jsonify({"error": "GPT_AUDIO_ENDPOINT or DATABRICKS_TOKEN not set"}), 500
-
-    system_prompt = (
-        "You are narrating a presentation slide. You receive the slide content "
-        "(title, data, bullets) and speaker notes. Deliver a smooth narration that "
-        "covers what is on the slide using the speaker notes as your script. "
-        "Stay faithful to the actual data and speaker notes — do not invent numbers "
-        "or facts. Never add bracketed stage directions like '[Confident tone]' or "
-        "'[Pause]'. Just speak naturally and clearly."
-    )
-    user_prompt = text
-
-    payload = {
-        "messages": [
-            {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-            {"role": "user", "content": [{"type": "text", "text": user_prompt}]},
-        ],
-        "temperature": 0.7,
-        "top_p": 0.95,
-        "max_tokens": 4096,
-        "modalities": ["text", "audio"],
-        "audio": {"voice": "alloy", "format": "pcm16"},
-        "stream": True,
-    }
-
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
-
-    def stream():
-        try:
-            with httpx.stream("POST", endpoint, json=payload, headers=headers, timeout=120.0) as resp:
-                resp.raise_for_status()
-                for line in resp.iter_lines():
-                    if not line or line.strip() == "":
-                        continue
-                    if line.startswith("data: [DONE]"):
-                        yield _sse("narrate_done", {})
-                        break
-                    if not line.startswith("data: "):
-                        continue
-                    try:
-                        chunk = json.loads(line[6:])
-                    except json.JSONDecodeError:
-                        continue
-
-                    choices = chunk.get("choices", [])
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta", {})
-                    audio = delta.get("audio")
-                    if not audio:
-                        continue
-
-                    audio_data = audio.get("data")
-                    transcript = audio.get("transcript")
-
-                    if transcript:
-                        yield _sse("narrate_transcript", {"text": transcript})
-                    if audio_data:
-                        yield _sse("narrate_audio", {"data": audio_data})
-
-        except Exception as e:
-            logger.error("Narrate error: %s", e)
-            yield _sse("narrate_error", {"message": str(e)})
-
-    return Response(stream(), mimetype="text/event-stream", headers={
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
-    })
-
-
-SLIDES_DIR = os.path.join(GENERATED_DIR, "slides")
-AUDIO_DIR = os.path.join(GENERATED_DIR, "audio")
-SLIDE_VIEWER_PATH = os.path.join(os.path.dirname(__file__), "slide_viewer.html")
-
-
-@app.route("/api/slide-viewer")
-def slide_viewer():
-    return send_from_directory(os.path.dirname(SLIDE_VIEWER_PATH), "slide_viewer.html")
-
-
-@app.route("/api/slide-image/<filename>")
-def slide_image(filename):
-    return send_from_directory(SLIDES_DIR, filename)
-
-
-@app.route("/api/slide-audio/<filename>")
-def slide_audio(filename):
-    return send_from_directory(AUDIO_DIR, filename)
-
-
-@app.route("/api/present", methods=["POST"])
-def present():
-    """Join a Teams meeting, share slides, and play narration.
-
-    Request body: { "meeting_url": "...", "guest_name": "...", "filename": "...",
-                    "slides_json": { ... } }
-    Response: SSE stream of progress events.
-    """
-    body = request.json or {}
-    meeting_url = body.get("meeting_url", "")
-    guest_name = body.get("guest_name", os.getenv("TEAMS_GUEST_NAME", "AI Presenter"))
-    filename = body.get("filename", "")
-    slides_json = body.get("slides_json", {})
-
-    if not meeting_url:
-        return jsonify({"error": "No meeting_url provided"}), 400
-    if not filename:
-        return jsonify({"error": "No filename provided"}), 400
-
-    def stream():
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-
-        presenter = TeamsPresenter(generated_dir=GENERATED_DIR)
-
-        try:
-            # Phase 1: Prepare assets
-            async def run_prepare():
-                events = []
-                async for evt in presenter.prepare_assets(filename, slides_json):
-                    events.append(evt)
-                return events
-
-            for evt in loop.run_until_complete(run_prepare()):
-                yield _sse(evt["event"], evt["data"])
-
-            # Phase 2: Join meeting
-            async def run_join():
-                events = []
-                async for evt in presenter.join_meeting(meeting_url, guest_name):
-                    events.append(evt)
-                return events
-
-            for evt in loop.run_until_complete(run_join()):
-                yield _sse(evt["event"], evt["data"])
-
-            # Phase 3: Present slides
-            async def run_present():
-                events = []
-                async for evt in presenter.present():
-                    events.append(evt)
-                return events
-
-            for evt in loop.run_until_complete(run_present()):
-                yield _sse(evt["event"], evt["data"])
-
-            # Phase 4: Leave
-            loop.run_until_complete(presenter.leave())
-            yield _sse("present_done", {"status": "complete"})
-
-        except Exception as e:
-            logger.error("Present error: %s", e, exc_info=True)
-            yield _sse("present_error", {"message": str(e)})
-            try:
-                loop.run_until_complete(presenter.leave())
-            except Exception:
-                pass
-        finally:
-            loop.close()
-
-    return Response(stream(), mimetype="text/event-stream", headers={
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
-    })
-
-
-@app.route("/api/export-video", methods=["POST"])
-def export_video():
-    """Generate a narrated MP4 video from a presentation.
-
-    Request body: { "filename": "deck_xxx.pptx", "slides_json": { ... } }
-    Response: SSE stream of progress, ending with a download link.
-    """
-    from video_exporter import export_presentation_video
-
-    body = request.json or {}
-    filename = body.get("filename", "")
-    slides_json = body.get("slides_json", {})
-
-    if not filename:
-        return jsonify({"error": "No filename provided"}), 400
-
-    def stream():
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-
-        presenter = TeamsPresenter(generated_dir=GENERATED_DIR)
-
-        try:
-            # Phase 1: Prepare assets (PPTX → PNGs + generate audio for ALL slides)
-            yield _sse("export_status", {"status": "preparing", "detail": "Converting slides & generating audio…"})
-
-            async def run_prepare():
-                events = []
-                async for evt in presenter.prepare_assets(filename, slides_json):
-                    events.append(evt)
-                return events
-
-            for evt in loop.run_until_complete(run_prepare()):
-                yield _sse(evt["event"], evt["data"])
-
-            slide_pngs = [str(p) for p in presenter.slide_pngs]
-            slide_wavs = [str(p) for p in presenter.slide_wavs]
-
-            if not slide_pngs:
-                yield _sse("export_error", {"message": "No slides found"})
-                return
-
-            # Phase 2: Export to MP4
-            yield _sse("export_status", {"status": "encoding", "detail": f"Encoding {len(slide_pngs)} slides to video…"})
-
-            video_name = filename.replace(".pptx", ".mp4")
-            video_path = os.path.join(GENERATED_DIR, video_name)
-
-            def on_progress(i, total):
-                pass  # SSE can't be sent from callback in sync context
-
-            export_presentation_video(
-                slide_pngs=slide_pngs,
-                slide_wavs=slide_wavs,
-                output_path=video_path,
-                on_progress=on_progress,
-            )
-
-            yield _sse("export_status", {"status": "done", "detail": "Video ready for download"})
-            yield _sse("export_complete", {"file": video_name})
-
-        except Exception as e:
-            logger.error("Export video error: %s", e, exc_info=True)
-            yield _sse("export_error", {"message": str(e)})
-        finally:
-            loop.close()
-
-    return Response(stream(), mimetype="text/event-stream", headers={
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
-    })
 
 
 if __name__ == "__main__":
